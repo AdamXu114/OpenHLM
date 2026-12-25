@@ -572,9 +572,7 @@ def main(args: Args):
     if not listener_ready(args.remote_host, args.remote_port, 2, args.retry_delay_s):
         raise SystemExit(
             f"nothing is accepting TCP on {args.remote_host}:{args.remote_port}.\n"
-            f"    Start the policy server first (doc/07 section 2), e.g.:\n"
-            f"      cd ~/Workspace/OpenHLM/src/openpi4OpenHLM\n"
-            f"      ./.venv/bin/python scripts/serve_policy.py --env JAKA --num-steps 10"
+            "    Start the policy server with an explicit JAKA checkpoint (doc/deployment.md, section 1)."
         )
 
     print(f"warmup    : one dummy inference on a long-lived connection (the first one compiles the "

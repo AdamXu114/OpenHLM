@@ -28,6 +28,8 @@ This repository contains the full stack for **OpenHLM**, including hardware setu
 
 ## Table of Contents
 
+Jaka VLA 中文指南 · [训练](doc/training.md) · [部署与实机验证](doc/deployment.md)
+
 - [📖 Overview](#overview)
 - [🛠️ Hardware Setup](#hardware-setup)
   - [Robot Data Collection Hardware](#robot-data-collection-hardware)

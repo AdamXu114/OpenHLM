@@ -24,7 +24,7 @@
 #
 #  常用用法
 #    bash setup_env.sh                  # 装环境（不含预训练权重，最快）
-#    bash setup_env.sh --with-weights   # 顺带下载 / 转换 pi05_base 权重（+20 GB 磁盘）
+#    bash setup_env.sh --with-weights   # 转换本地 pi05_base 权重（+20 GB 磁盘）
 #    bash setup_env.sh --check          # 只自检，不安装
 #    bash setup_env.sh --dry-run        # 只打印将要执行的命令
 #    bash setup_env.sh --recreate       # 删掉 .venv 从零重建
@@ -32,7 +32,7 @@
 #
 #  与官方 README 的对应关系
 #    根 README「Environment Setup」+ openpi README「Installation / PyTorch Setup」
-#    + doc/08-local-machine.md 里踩过的坑（pyarrow 冲突、transformers 补丁、权重转换）
+#    + doc/training.md 里踩过的坑（pyarrow 冲突、transformers 补丁、权重转换）
 # =============================================================================
 
 # 被 `sh setup_env.sh` 调用时（dash 不支持 pipefail），自动转用 bash 重新执行
@@ -126,7 +126,7 @@ usage() {
   cat <<'EOF'
 
 可选参数
-  --with-weights            准备 pi05_base PyTorch 权重（约 +20 GB 磁盘 / 需网络）
+  --with-weights            转换本地 pi05_base 权重（原始及转换产物共约 20 GB）
   --checkpoint-dir <dir>    pi05_base（JAX 格式）本地目录，配合 --with-weights
   --data-dir <dir>          数据集根目录（HF_LEROBOT_HOME），默认 <仓库>/data
   --force-convert           已有 PyTorch 权重也重新转换
@@ -521,7 +521,7 @@ verify_deploy_client() {
 ensure_assets() {
   local jax_dir="$1" pt_dir="$2"
   (( DRY_RUN )) && return 0
-  # doc/08 坑 4：上游转换脚本复制 assets 的路径有误，这里补一份 norm stats
+  # doc/training.md 第 2 节：上游转换脚本复制 assets 的路径有误，这里补一份 norm stats
   if [[ -d "$jax_dir/assets" ]] && [[ ! -d "$pt_dir/assets" ]]; then
     log "补拷 norm stats：$jax_dir/assets"
     cp -r "$jax_dir/assets" "$pt_dir/assets"
@@ -547,7 +547,7 @@ prepare_weights() {
   mem_gb=$(awk '/MemTotal/ {printf "%d", $2/1024/1024}' /proc/meminfo)
   if (( mem_gb < 28 )); then
     warn "转换 pi05_base 峰值内存约 28 GB（官方脚本），本机 ${mem_gb} GB 可能 OOM。"
-    warn "低内存替代方案见 doc/08-local-machine.md 的 tools/convert_pi05_lowmem.py（峰值 ~13 GB）。"
+    warn "低内存替代方案见 doc/training.md 的 tools/convert_pi05_lowmem.py（峰值 ~13 GB）。"
   fi
 
   if [[ ! -d "$jax_dir" ]]; then
@@ -624,29 +624,12 @@ summary() {
   venv        $VENV_DIR
   env 文件    $REPO_ROOT/env.sh    （source env.sh 后即可跑训练 / 部署）
 
-  pyproject 里 jaka_tabletop_pick 的 pytorch_weight_path 是按训练机写的绝对路径，
-  换机器必须用命令行覆盖（safetensors 不展开 ~）：
+  本机训练见 $REPO_ROOT/doc/training.md
+  数据根目录为 $DATA_DIR，请在训练前核对 repo_id 并计算归一化统计量。
+  训练时用 --pytorch-weight-path 指定本机基座目录。
 
-  # 训练（单卡）
-  source env.sh && cd src/openpi4OpenHLM
-  CUDA_VISIBLE_DEVICES=0 ./.venv/bin/python scripts/train_pytorch.py jaka_tabletop_pick \\
-    --exp-name jaka_pick_real_v1 --overwrite \\
-    --batch-size 8 --num-train-steps 30000 --save-interval 5000 \\
-    --use-8bit-adam --lr-schedule.decay-steps 30000 --lr-schedule.warmup-steps 1000 \\
-    --pytorch-weight-path "$OPENPI_DATA_HOME/openpi-assets/checkpoints/pi05_base_pytorch"
-
-  # 策略服务（部署服务端）
-  CUDA_VISIBLE_DEVICES=0 ./.venv/bin/python scripts/serve_policy.py --env JAKA --num-steps 10 \\
-    policy:checkpoint --policy.config=jaka_tabletop_pick \\
-    --policy.dir=checkpoints/jaka_tabletop_pick/jaka_pick_real_v1/30000
-
-  # 部署客户端（无显示器时务必加 --no-opencv-visualize）
-  cd src/GR00T-WholeBodyControl4OpenHLM/openpi-eval
-  python main.py --env jaka_tabletop_pick --no-opencv-visualize --mock --use-fake-policy
-
-  训练前按 doc/02-data.md 准备数据（HF_LEROBOT_HOME=$DATA_DIR）；改过数据要重算 norm stats。
-  XLA_PYTHON_CLIENT_PREALLOCATE / WANDB_MODE / PYTHONPATH 已在 env.sh 里；
-  CUDA_VISIBLE_DEVICES 按实际空闲的卡指定（多卡机器务必显式指定）。
+  策略服务、自检和实机接入见 $REPO_ROOT/doc/deployment.md
+  请显式选择与训练配置、归一化统计量和 base_link 约定匹配的 checkpoint。
 EOF
 }
 

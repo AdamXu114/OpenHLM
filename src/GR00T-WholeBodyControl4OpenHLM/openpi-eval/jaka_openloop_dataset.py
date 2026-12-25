@@ -1,24 +1,18 @@
-"""Open-loop deployment test: dataset images + live ZMQ state, actions on the wire.
+"""Open-loop deployment test with selectable dataset or live-robot state.
 
 Same control loop as ``main.py`` -- 30 Hz pacing, a policy query every ``open_loop_horizon``
-steps, and ``JakaTabletopEnv.step`` publishing protocol-v1 frames -- but the observation is
-split:
-
-  * ``head_image_left``  <- the recorded LeRobot episode (frame t);
-  * ``state`` (30-dim)   <- the **live** robot StatePublisher over ZMQ (JSON, :28711),
-                            parsed exactly as ``JakaTabletopEnv._poll_observation`` does in
-                            ``main.py`` (joints reordered SIM->policy, base_link quat ->
-                            roll/pitch/yaw, yaw velocity from successive states).
+steps, and ``JakaTabletopEnv.step`` publishing protocol-v1 frames -- with the recorded
+LeRobot episode image as the camera input. State comes from the robot by default; pass
+``--state-source dataset`` to use the matching recorded 30-D state instead.
 
 The action still goes through the production joint reorder + anchor integration + protocol
-v1 publish (with ``anchor_body=base_link``, ``joint_order=jaka``, per-process
-``stream_id``), so the motion buffer / low-level policy / simulator sees real frames while
-the real robot neither senses the camera nor acts.
+v1 publish (with ``anchor_body=base_link``, ``joint_order=jaka``, per-process ``stream_id``).
+The action PUB is always active unless its port/address is changed, regardless of the state
+source; use an isolated port such as 28799 when no downstream controller should receive it.
 
-Default state endpoint: ``tcp://10.5.5.120:28711`` (robot StatePublisher; override with
-``--state-host/--state-port``). The action PUB binds ``10.5.5.130:28701`` by default (this
-PC's wired address, what the robot's SuperZmq connects to); override with
-``--jaka-motion-zmq-address/--jaka-motion-zmq-port``.
+Robot-state endpoint: ``tcp://10.5.5.120:28711`` (override with ``--state-host/--state-port``).
+The action PUB binds ``10.5.5.130:28701`` by default (override with
+``--jaka-motion-zmq-address/--jaka-motion-zmq-port``).
 
 ======================= 常用命令（直接复制） =======================
 
@@ -26,7 +20,7 @@ PC's wired address, what the robot's SuperZmq connects to); override with
 cd ~/workspace/OpenHLM/src/openpi4OpenHLM
 ./.venv/bin/python scripts/serve_policy.py --env JAKA --num-steps 10 --port 8000 \\
     policy:checkpoint --policy.config=jaka_tabletop_pick \\
-    --policy.dir=checkpoints/jaka_tabletop_pick/jaka_pick_real_v2/30000
+    --policy.dir=checkpoints/jaka_pick_realenv/jaka_pick_real_v2/30000
 
 # 1) 后续命令都先执行这两行
 cd ~/workspace/OpenHLM/src/GR00T-WholeBodyControl4OpenHLM/openpi-eval
@@ -48,6 +42,11 @@ export PYTHONPATH=~/workspace/OpenHLM/src/GR00T-WholeBodyControl4OpenHLM
 ~/workspace/OpenHLM/src/openpi4OpenHLM/.venv/bin/python jaka_openloop_dataset.py \\
     --dataset-episode 0 --max-steps 40 --jaka-motion-zmq-port 28799
 
+# 5a) 图像和 state 都从数据集逐帧读取；动作仍会发布，先隔离到本机回环端口
+~/workspace/OpenHLM/src/openpi4OpenHLM/.venv/bin/python jaka_openloop_dataset.py \\
+    --dataset-episode 0 --state-source dataset --max-steps 40 \\
+    --jaka-motion-zmq-address 127.0.0.1 --jaka-motion-zmq-port 28799
+
 # 6) 换一条 episode（0..39；与源 episode 的对应关系见 conversion_manifest.json）
 ~/workspace/OpenHLM/src/openpi4OpenHLM/.venv/bin/python jaka_openloop_dataset.py \\
     --dataset-episode 12 --max-steps 1000 --jaka-motion-zmq-port 28701
@@ -66,7 +65,7 @@ export PYTHONPATH=~/workspace/OpenHLM/src/GR00T-WholeBodyControl4OpenHLM
     --dataset-episode 0 --state-host 10.5.5.120 --state-port 28711 \\
     --remote-host 192.168.1.10 --remote-port 8000 --jaka-motion-zmq-port 28701
 
-# 10) 数据集不在自动探测路径时（默认 record_teleop/record_data/lerobot_train/jaka_pick）
+# 10) 只有数据集不在仓库 data/jaka_pick 时才指定其他路径
 ~/workspace/OpenHLM/src/openpi4OpenHLM/.venv/bin/python jaka_openloop_dataset.py \\
     --dataset-root ~/lerobot_data/jaka_pick --dataset-episode 0 \\
     --jaka-motion-zmq-port 28701
@@ -90,10 +89,17 @@ from __future__ import annotations
 import dataclasses
 import io
 import json
-import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
+
+# Resolve gear_sonic when run directly from the checkout (same bootstrap as main.py).
+# Without this, importing jaka_tabletop_env -> sonic_g1_env -> gear_sonic fails unless
+# PYTHONPATH includes the GR00T-WholeBodyControl4OpenHLM directory.
+sys.path.append(str(Path(__file__).resolve().parent.parent))
+sys.path.append(str(Path(__file__).resolve().parent.parent.parent))
 
 import numpy as np
 import tqdm
@@ -112,23 +118,15 @@ from main import build_policy_request, prevent_keyboard_interrupt
 from loop_stats import PeriodicStats
 
 # ---------------------------------------------------------------------------
-# Dataset discovery (same candidates as the other replay tools)
+# The default is the repository's current Jaka dataset. --dataset-root can override it.
 # ---------------------------------------------------------------------------
 _HERE = Path(__file__).resolve().parent
 _REPO_ROOT = _HERE.parents[2]
-_DATASET_LEAF = ("jaka_pick",)
-DATASET_ROOT_CANDIDATES = (
-    _REPO_ROOT / "record_teleop" / "record_data" / "lerobot_train" / Path(*_DATASET_LEAF),
-    Path(os.path.expanduser("~")) / "lerobot_data" / Path(*_DATASET_LEAF),
-    _REPO_ROOT / "data" / Path(*_DATASET_LEAF),
-)
+DEFAULT_DATASET_ROOT = _REPO_ROOT / "data" / "jaka_pick_merged"
 
 
 def detect_dataset_root() -> str:
-    for cand in DATASET_ROOT_CANDIDATES:
-        if (cand / "meta" / "info.json").is_file():
-            return str(cand)
-    return str(DATASET_ROOT_CANDIDATES[0])
+    return str(DEFAULT_DATASET_ROOT)
 
 
 def load_episode(root: str, episode: int) -> dict:
@@ -176,26 +174,45 @@ def yaw_of_quat(q) -> float:
 
 
 class DatasetImageZmqStateEnv(JakaTabletopEnv):
-    """``JakaTabletopEnv`` with dataset images and a live ZMQ state.
+    """Dataset image + either dataset state or live robot ZMQ state.
 
-    The env is built with ``mock=True`` so it binds only the action PUB socket; a separate
-    SUB socket is connected to the robot StatePublisher (same JSON payload main.py parses).
-    ``get_observation`` returns the current dataset image plus the freshest state, and
-    ``step`` keeps the production publish path unchanged.
+    ``mock=True`` keeps the camera sockets disconnected while the inherited action
+    PUB remains active. In robot mode, the inherited state SUB connects to the live
+    StatePublisher; in dataset mode, state rows are indexed alongside the images.
     """
 
-    def __init__(self, *args, images: np.ndarray, state_host: str, state_port: int, **kwargs):
+    def __init__(
+        self,
+        *args,
+        images: np.ndarray,
+        states: np.ndarray,
+        state_source: Literal["robot", "dataset"],
+        state_host: str,
+        state_port: int,
+        **kwargs,
+    ):
         super().__init__(*args, mock=True, **kwargs)
         if len(images) == 0:
             raise ValueError("images must not be empty")
+        if state_source not in ("robot", "dataset"):
+            raise ValueError(f"state_source must be 'robot' or 'dataset', got {state_source!r}")
         self._images = images
         self._t = 0
+        self._state_source = state_source
         self._state_endpoint = f"tcp://{state_host}:{state_port}"
+        self._dataset_states = np.asarray(states, dtype=np.float32)
+        if self._dataset_states.shape != (len(images), self.state_dim):
+            raise ValueError(
+                f"dataset states must have shape ({len(images)}, {self.state_dim}), "
+                f"got {self._dataset_states.shape}"
+            )
+        if not np.isfinite(self._dataset_states).all():
+            raise ValueError("dataset states contain nonfinite values")
 
-        self._state_sub = self._zmq_context.socket(zmq.SUB)
-        self._state_sub.setsockopt(zmq.SUBSCRIBE, b"")
-        self._state_sub.setsockopt(zmq.CONFLATE, 1)
-        self._state_sub.connect(self._state_endpoint)
+        # JakaTabletopEnv created this SUB socket (unconnected because mock=True).
+        # Reuse it rather than replacing/leaking a second socket.
+        if self._state_source == "robot":
+            self._state_sub.connect(self._state_endpoint)
 
     @property
     def frame_count(self) -> int:
@@ -218,7 +235,7 @@ class DatasetImageZmqStateEnv(JakaTabletopEnv):
         return self.get_observation()
 
     def _fresh_state(self) -> np.ndarray:
-        """Fresh 30-dim state from ZMQ, with the env's own freshness/timeout rules."""
+        """Fresh 30-dim state from robot ZMQ, with the env's freshness rules."""
         now = time.monotonic()
         if self._last_observation_poll is None or now - self._last_observation_poll > self._observation_max_age:
             self._poll_observation()
@@ -248,7 +265,8 @@ class DatasetImageZmqStateEnv(JakaTabletopEnv):
 
     def get_observation(self):
         i = min(self._t, len(self._images) - 1)
-        return {"head_image_left": self._images[i], "state": self._fresh_state()}
+        state = self._dataset_states[i] if self._state_source == "dataset" else self._fresh_state()
+        return {"head_image_left": self._images[i], "state": state}
 
 
 # ---------------------------------------------------------------------------
@@ -257,7 +275,7 @@ class DatasetImageZmqStateEnv(JakaTabletopEnv):
 
 @dataclasses.dataclass
 class Args:
-    dataset_root: str = ""                    # empty = auto-detect
+    dataset_root: str = ""                    # empty = repo data/jaka_pick
     dataset_episode: int = 0
     dataset_loop: bool = False                # wrap to frame 0 when the episode ends
 
@@ -269,9 +287,10 @@ class Args:
     remote_port: int = 8000
     prompt: str = ""                          # empty = the dataset's own task string
 
-    # Live state (same JSON protocol main.py subscribes to)
-    state_host: str = "10.5.5.120"
-    state_port: int = 28711
+    # State input: dataset row or the live robot StatePublisher.
+    state_source: Literal["robot", "dataset"] = "robot"
+    state_host: str = "10.5.5.120"  # used only when state_source=robot
+    state_port: int = 28711          # used only when state_source=robot
 
     # Motion stream: bind on this PC's wired address so the robot's SuperZmq can connect.
     jaka_motion_zmq_address: str = "10.5.5.130"
@@ -302,7 +321,10 @@ def main(args: Args) -> None:
           + (f"   <- raw {src}" if src else ""))
     print(f"task    : '{prompt}'")
     print(f"images  : dataset episode frame t")
-    print(f"state   : tcp://{args.state_host}:{args.state_port} (live ZMQ)")
+    if args.state_source == "robot":
+        print(f"state   : tcp://{args.state_host}:{args.state_port} (live robot ZMQ)")
+    else:
+        print("state   : dataset episode frame t")
     print(f"motion  : tcp://{args.jaka_motion_zmq_address}:{args.jaka_motion_zmq_port}")
 
     pos = tuple(float(v) for v in ep["actions"][0, 33:36]) if args.anchor_from_dataset else args.initial_anchor_pos
@@ -321,6 +343,8 @@ def main(args: Args) -> None:
         initial_anchor_pos=pos,
         initial_anchor_rpy=rpy,
         images=ep["images"],
+        states=ep["states"],
+        state_source=args.state_source,
         state_host=args.state_host,
         state_port=args.state_port,
     )
@@ -330,7 +354,8 @@ def main(args: Args) -> None:
     print(f"stream_id: {env._pose_metadata.get('stream_id')}")
 
     # Same warmup as main.py: 10 calls with the episode's first observation.
-    print("\nWarming up policy server (first state read waits for the robot StatePublisher)...")
+    wait_note = "first state read waits for the robot StatePublisher" if args.state_source == "robot" else "state comes from the dataset"
+    print(f"\nWarming up policy server ({wait_note})...")
     warm_start = time.time()
     obs = env.get_observation()
     print(f"first state[:3]={np.round(obs['state'][:3], 4)}  image={obs['head_image_left'].shape}")
@@ -385,7 +410,8 @@ def main(args: Args) -> None:
             env.advance()
 
             snap = env.rx_snapshot(reset=True)
-            stats.note_external("state", snap["state"]["count"], snap["state"]["max_gap_s"])
+            if args.state_source == "robot":
+                stats.note_external("state", snap["state"]["count"], snap["state"]["max_gap_s"])
             stats.maybe_print()
 
             if env.exhausted:

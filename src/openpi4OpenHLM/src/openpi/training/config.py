@@ -993,7 +993,7 @@ _CONFIGS = [
         name="jaka_tabletop_pick",
         model=pi0_config.Pi0Config(pi05=True, action_dim=33, action_horizon=50, discrete_state_input=True),
         data=LeRobotJakaDataConfig(
-            repo_id="jaka_pick",
+            repo_id="jaka_pick_merged",
             base_config=DataConfig(prompt_from_task=True),
             use_delta_joint_actions=False,
         ),
